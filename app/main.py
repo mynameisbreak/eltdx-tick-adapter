@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -19,6 +20,8 @@ from .normalizers import (
 
 SETTINGS = load_settings()
 GATEWAY_URL = SETTINGS.gateway_url
+
+logger = logging.getLogger(__name__)
 
 
 class FallbackGateway:
@@ -99,6 +102,14 @@ async def realtime(symbols: str | None = Query(default=None)) -> dict[str, list[
     del symbols  # The custom-source contract requires a full-market snapshot.
     try:
         listed = await gateway.call("codes.latest_stock_list", {})
+        # codes.latest_stock_list 只含 A 股(category=a_share), 不含 ETF/指数;
+        # 单独取 ETF 代码表并入, 否则面板侧 etf_symbol_count 恒为 0。
+        # ETF 表取不到时降级为「仅股票快照」, 不让整张快照失败。
+        try:
+            etfs = await gateway.call("codes.all_etfs", {})
+        except AdapterError as exc:
+            logger.warning("codes.all_etfs 调用失败, 本轮快照仅含股票: %s", exc)
+            etfs = []
         name_by_code: dict[str, str] = {}
         full_codes: list[str] = []
         for row in result_rows(listed):
@@ -116,6 +127,9 @@ async def realtime(symbols: str | None = Query(default=None)) -> dict[str, list[
                 name_by_code[full.lower()] = name
         if isinstance(listed, list):
             full_codes.extend(code for code in listed if isinstance(code, str))
+        # codes.all_etfs 返回纯代码字符串列表(如 "sh588560"), 与股票表的 dict 结构不同
+        if isinstance(etfs, list):
+            full_codes.extend(code for code in etfs if isinstance(code, str))
         full_codes = list(dict.fromkeys(full_codes))
         result = await gateway.call("helpers.full_quotes", {"codes": full_codes})
     except AdapterError as exc:
